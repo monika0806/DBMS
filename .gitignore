@@ -1,5 +1,30 @@
+# Dependencies & virtual environments
+node_modules/
+backend/venv/
 venv/
+
+# Secrets & local environment files
 .env
+backend/.env
+*.local
+
+# Build & Python cache
+frontend/dist/
+frontend/dist-ssr/
 __pycache__/
 *.pyc
-uploads/*
+*.pyo
+
+# OS & editor files
+.DS_Store
+**/.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Runtime uploads
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Temporary pasted screenshots
+Pasted *.png

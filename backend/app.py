@@ -1,5 +1,6 @@
 
-from flask import Flask, jsonify
+import os
+from flask import Flask, jsonify, send_from_directory
 from flask_cors import CORS
 from flask_bcrypt import Bcrypt
 from routes.returns import returns_bp
@@ -65,6 +66,12 @@ def health():
         "status": "healthy",
         "project": "ShareSpace"
     })
+
+
+@app.route("/uploads/<path:filename>")
+def serve_uploaded_file(filename):
+    uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+    return send_from_directory(uploads_dir, filename)
 
 
 if __name__ == "__main__":

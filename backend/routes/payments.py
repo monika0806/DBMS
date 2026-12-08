@@ -2,6 +2,7 @@
 from flask import Blueprint, jsonify, request
 from config.db import get_db_connection
 from utils.auth_middleware import token_required, admin_required
+from utils.admin_notify import notify_admins
 
 payments_bp = Blueprint("payments", __name__)
 
@@ -79,6 +80,17 @@ def create_payment(fine_id):
 
         payment_id = cursor.lastrowid
 
+        cursor.execute(
+            "SELECT full_name FROM users WHERE user_id = %s",
+            (user_id,),
+        )
+        student_row = cursor.fetchone()
+        student_name = student_row["full_name"] if student_row else f"User #{user_id}"
+        notify_admins(
+            cursor,
+            f"Fine payment #{payment_id} of ₹{float(fine['fine_amount']):.2f} via {payment_method} submitted by {student_name} for Fine #{fine_id}. Pending admin approval.",
+        )
+
         connection.commit()
 
         return jsonify({
@@ -137,9 +149,32 @@ def get_my_payments():
 
         payments = cursor.fetchall()
 
+        cursor.execute("""
+            SELECT
+                br.request_id,
+                br.bill_number,
+                br.start_date,
+                br.end_date,
+                br.rental_days,
+                br.daily_price,
+                br.total_rental_amount,
+                br.payment_method,
+                br.payment_status,
+                br.paid_at,
+                br.request_status,
+                r.resource_name
+            FROM borrow_requests br
+            JOIN resources r ON br.resource_id = r.resource_id
+            WHERE br.borrower_id = %s
+              AND (br.total_rental_amount > 0 OR br.payment_status != 'Unpaid')
+            ORDER BY COALESCE(br.paid_at, br.request_date) DESC, br.request_id DESC
+        """, (user_id,))
+        rental_payments = cursor.fetchall()
+
         return jsonify({
             "total": len(payments),
-            "payments": payments
+            "payments": payments,
+            "rental_payments": rental_payments
         }), 200
 
     except Exception as e:
@@ -189,9 +224,41 @@ def get_all_payments():
 
         payments = cursor.fetchall()
 
+        cursor.execute("""
+            SELECT
+                br.request_id,
+                br.bill_number,
+                br.start_date,
+                br.end_date,
+                br.rental_days,
+                br.daily_price,
+                br.total_rental_amount,
+                br.payment_method,
+                br.payment_status,
+                br.paid_at,
+                br.request_date,
+                br.request_status,
+                r.resource_name,
+                u.full_name AS borrower_name,
+                u.email AS borrower_email,
+                owner_u.full_name AS owner_name,
+                owner_u.email AS owner_email
+            FROM borrow_requests br
+            JOIN resources r ON br.resource_id = r.resource_id
+            JOIN users u ON br.borrower_id = u.user_id
+            JOIN users owner_u ON r.owner_id = owner_u.user_id
+            WHERE br.total_rental_amount > 0 OR br.payment_status != 'Unpaid'
+            ORDER BY
+                CASE WHEN br.payment_status = 'Pending' THEN 0 ELSE 1 END,
+                COALESCE(br.paid_at, br.request_date) DESC,
+                br.request_id DESC
+        """)
+        rental_payments = cursor.fetchall()
+
         return jsonify({
             "total": len(payments),
-            "payments": payments
+            "payments": payments,
+            "rental_payments": rental_payments
         }), 200
 
     except Exception as e:

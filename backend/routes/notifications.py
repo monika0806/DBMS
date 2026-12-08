@@ -96,6 +96,39 @@ def get_all_notifications():
         connection.close()
 
 
+@notifications_bp.route("/admin/inbox", methods=["GET"])
+@admin_required
+def get_admin_inbox():
+    """Return all activity notifications addressed to the logged-in admin."""
+    connection = get_db_connection()
+    if not connection:
+        return jsonify({"message": "Database connection failed"}), 500
+
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute("""
+            SELECT
+                notification_id,
+                message,
+                is_read,
+                created_at
+            FROM notifications
+            WHERE user_id = %s
+            ORDER BY created_at DESC, notification_id DESC
+        """, (request.user["user_id"],))
+        inbox = cursor.fetchall()
+        return jsonify({
+            "total": len(inbox),
+            "notifications": inbox
+        }), 200
+    except Exception as e:
+        print("Admin inbox error:", e)
+        return jsonify({"message": "Unable to fetch admin alerts"}), 500
+    finally:
+        cursor.close()
+        connection.close()
+
+
 # -------------------------------------------------
 # 3. STUDENT: MARK OWN NOTIFICATION AS READ
 # -------------------------------------------------

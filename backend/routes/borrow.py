@@ -1,7 +1,9 @@
 from flask import Blueprint, request, jsonify
 from config.db import get_db_connection
 from utils.auth_middleware import token_required, admin_required
+from utils.admin_notify import notify_admins
 
+import datetime
 from datetime import date
 
 borrow_bp = Blueprint("borrow", __name__)
@@ -20,6 +22,8 @@ def create_borrow_request():
     resource_id = data.get("resource_id")
     start_date = data.get("start_date")
     end_date = data.get("end_date")
+    pay_now = bool(data.get("pay_now", False))
+    payment_method = (data.get("payment_method") or "").strip() or None
 
     if not all([resource_id, start_date, end_date]):
         return jsonify({
@@ -82,7 +86,7 @@ def create_borrow_request():
                 "message": "You cannot borrow your own resource"
             }), 400
 
-        if resource["availability_status"] != "Available":
+        if resource["approval_status"] != "Approved" or resource["availability_status"] != "Available":
             connection.rollback()
             return jsonify({
                 "message": "This resource is currently unavailable"
@@ -132,6 +136,24 @@ def create_borrow_request():
                 "message": "Resource is already booked for the selected dates"
             }), 409
 
+        rental_days = (end - start).days + 1
+        daily_price = round(float(resource["rental_price"] or 0), 2)
+        total_rental_amount = round(rental_days * daily_price, 2)
+
+        if total_rental_amount == 0:
+            payment_status = "Paid"
+            payment_method = payment_method or "Free"
+        elif pay_now:
+            if not payment_method:
+                connection.rollback()
+                return jsonify({
+                    "message": "Please select a payment method to pay now"
+                }), 400
+            payment_status = "Pending"
+        else:
+            payment_status = "Unpaid"
+            payment_method = None
+
         cursor.execute("""
             INSERT INTO borrow_requests
             (
@@ -139,24 +161,70 @@ def create_borrow_request():
                 borrower_id,
                 start_date,
                 end_date,
-                request_status
+                rental_days,
+                daily_price,
+                total_rental_amount,
+                request_status,
+                payment_status,
+                payment_method,
+                paid_at
             )
-            VALUES (%s, %s, %s, %s, 'Pending')
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'Pending', %s, %s, %s)
         """, (
             resource_id,
             request.user["user_id"],
             start,
-            end
+            end,
+            rental_days,
+            daily_price,
+            total_rental_amount,
+            payment_status,
+            payment_method,
+            datetime.datetime.now() if payment_status != "Unpaid" else None,
         ))
 
         request_id = cursor.lastrowid
+        bill_number = f"SS-BILL-{request_id:05d}"
+
+        cursor.execute(
+            "UPDATE borrow_requests SET bill_number = %s WHERE request_id = %s",
+            (bill_number, request_id),
+        )
+
+        cursor.execute(
+            "SELECT full_name FROM users WHERE user_id = %s",
+            (request.user["user_id"],),
+        )
+        borrower_row = cursor.fetchone()
+        borrower_name = borrower_row["full_name"] if borrower_row else f"User #{request.user['user_id']}"
+
+        if payment_status == "Pending":
+            notify_admins(
+                cursor,
+                f"New borrow request #{request_id} & rental payment submitted by {borrower_name} for '{resource['resource_name']}' ({rental_days} day(s), ₹{total_rental_amount:.2f} via {payment_method}, Bill {bill_number}). Needs payment & request approval.",
+            )
+        else:
+            notify_admins(
+                cursor,
+                f"New borrow request #{request_id} submitted by {borrower_name} for '{resource['resource_name']}' ({rental_days} day(s), ₹{total_rental_amount:.2f}, Payment: {payment_status}, Bill {bill_number}).",
+            )
 
         connection.commit()
 
         return jsonify({
-            "message": "Borrow request submitted successfully",
+            "message": (
+                "Borrow request submitted and rental payment recorded (pending admin confirmation)."
+                if payment_status == "Pending"
+                else "Borrow request submitted successfully"
+            ),
             "request_id": request_id,
-            "status": "Pending"
+            "status": "Pending",
+            "rental_days": rental_days,
+            "daily_price": daily_price,
+            "total_rental_amount": total_rental_amount,
+            "payment_status": payment_status,
+            "payment_method": payment_method,
+            "bill_number": bill_number,
         }), 201
 
     except Exception as e:
@@ -196,13 +264,23 @@ def get_my_requests():
                 br.resource_id,
                 r.resource_name,
                 r.resource_image,
+                c.category_name,
                 br.start_date,
                 br.end_date,
+                br.rental_days,
+                br.daily_price,
+                br.total_rental_amount,
                 br.request_date,
-                br.request_status
+                br.request_status,
+                br.payment_status,
+                br.payment_method,
+                br.paid_at,
+                br.bill_number
             FROM borrow_requests br
             JOIN resources r
                 ON br.resource_id = r.resource_id
+            LEFT JOIN categories c
+                ON r.category_id = c.category_id
             WHERE br.borrower_id = %s
             ORDER BY br.request_date DESC
         """, (request.user["user_id"],))
@@ -246,16 +324,28 @@ def get_all_requests():
                 br.request_id,
                 br.resource_id,
                 r.resource_name,
+                r.owner_id,
+                owner_u.full_name AS owner_name,
+                owner_u.email AS owner_email,
                 br.borrower_id,
                 u.full_name AS borrower_name,
                 u.email AS borrower_email,
                 br.start_date,
                 br.end_date,
+                br.rental_days,
+                br.daily_price,
+                br.total_rental_amount,
                 br.request_date,
-                br.request_status
+                br.request_status,
+                br.payment_status,
+                br.payment_method,
+                br.paid_at,
+                br.bill_number
             FROM borrow_requests br
             JOIN resources r
                 ON br.resource_id = r.resource_id
+            JOIN users owner_u
+                ON r.owner_id = owner_u.user_id
             JOIN users u
                 ON br.borrower_id = u.user_id
             ORDER BY br.request_date DESC
@@ -330,7 +420,7 @@ def approve_request(request_id):
             connection.rollback()
             return jsonify({"message": "Resource not found"}), 404
 
-        if resource["availability_status"] != "Available":
+        if resource["approval_status"] != "Approved" or resource["availability_status"] != "Available":
             connection.rollback()
             return jsonify({
                 "message": "Resource is no longer available"
@@ -366,13 +456,15 @@ def approve_request(request_id):
                 request_id,
                 issue_date,
                 due_date,
+                daily_rental_price,
                 loan_status
             )
-            VALUES (%s, %s, %s, 'Active')
+            VALUES (%s, %s, %s, %s, 'Active')
         """, (
             request_id,
             borrow_request["start_date"],
-            borrow_request["end_date"]
+            borrow_request["end_date"],
+            borrow_request["daily_price"] if borrow_request.get("daily_price") is not None else resource["rental_price"]
         ))
 
         loan_id = cursor.lastrowid
@@ -391,14 +483,24 @@ def approve_request(request_id):
             WHERE resource_id = %s
         """, (borrow_request["resource_id"],))
 
-        # Notify student
+        # Notify borrower (owner identity kept strictly private)
         cursor.execute("""
             INSERT INTO notifications (user_id, message)
             VALUES (%s, %s)
         """, (
             borrow_request["borrower_id"],
-            f"Your borrow request #{request_id} has been approved."
+            f"Your borrow request #{request_id} for '{resource['resource_name']}' has been approved. Please collect it from the ShareSpace Admin desk."
         ))
+
+        # Notify item owner anonymously (borrower identity kept strictly private)
+        if resource["owner_id"] != borrow_request["borrower_id"]:
+            cursor.execute("""
+                INSERT INTO notifications (user_id, message)
+                VALUES (%s, %s)
+            """, (
+                resource["owner_id"],
+                f"Your listed item '{resource['resource_name']}' has been rented out via ShareSpace Admin (Loan #{loan_id}, {borrow_request['start_date']} to {borrow_request['end_date']})."
+            ))
 
         connection.commit()
 
@@ -563,6 +665,257 @@ def cancel_request(request_id):
             "message": "Unable to cancel borrow request"
         }), 500
 
+    finally:
+        cursor.close()
+        connection.close()
+
+
+# -------------------------------------------------
+# 7. STUDENT: PAY RENTAL FOR A BORROW REQUEST
+# -------------------------------------------------
+
+@borrow_bp.route("/<int:request_id>/pay", methods=["POST"])
+@token_required
+def pay_borrow_request(request_id):
+    """Record a rental payment for a student's borrow request."""
+    data = request.get_json(silent=True) or {}
+    payment_method = (data.get("payment_method") or "").strip()
+
+    if not payment_method:
+        return jsonify({"message": "Payment method is required"}), 400
+
+    connection = get_db_connection()
+    if not connection:
+        return jsonify({"message": "Database connection failed"}), 500
+
+    cursor = connection.cursor(dictionary=True)
+    try:
+        connection.start_transaction()
+        cursor.execute(
+            "SELECT * FROM borrow_requests WHERE request_id = %s FOR UPDATE",
+            (request_id,),
+        )
+        borrow_request = cursor.fetchone()
+
+        if not borrow_request:
+            connection.rollback()
+            return jsonify({"message": "Borrow request not found"}), 404
+
+        if borrow_request["borrower_id"] != request.user["user_id"]:
+            connection.rollback()
+            return jsonify({"message": "Access denied"}), 403
+
+        if borrow_request["request_status"] in ("Rejected", "Cancelled"):
+            connection.rollback()
+            return jsonify({
+                "message": "Cannot pay for a rejected or cancelled request"
+            }), 409
+
+        if borrow_request["payment_status"] == "Paid":
+            connection.rollback()
+            return jsonify({"message": "This rental bill has already been paid"}), 400
+
+        if borrow_request["payment_status"] == "Pending":
+            connection.rollback()
+            return jsonify({
+                "message": "A rental payment is already pending admin confirmation"
+            }), 409
+
+        total_amount = float(borrow_request["total_rental_amount"] or 0)
+        new_status = "Paid" if total_amount == 0 else "Pending"
+
+        cursor.execute("""
+            UPDATE borrow_requests
+            SET payment_status = %s,
+                payment_method = %s,
+                paid_at = CURRENT_TIMESTAMP
+            WHERE request_id = %s
+        """, (new_status, payment_method, request_id))
+
+        if new_status == "Pending":
+            cursor.execute("""
+                SELECT u.full_name, r.resource_name
+                FROM users u
+                JOIN resources r ON r.resource_id = %s
+                WHERE u.user_id = %s
+            """, (borrow_request["resource_id"], request.user["user_id"]))
+            info = cursor.fetchone() or {}
+            borrower_name = info.get("full_name") or f"User #{request.user['user_id']}"
+            res_name = info.get("resource_name") or f"Resource #{borrow_request['resource_id']}"
+            bill_no = borrow_request["bill_number"] or f"SS-BILL-{request_id:05d}"
+            notify_admins(
+                cursor,
+                f"Rental payment of ₹{total_amount:.2f} via {payment_method} submitted by {borrower_name} for '{res_name}' (Request #{request_id}, Bill {bill_no}). Pending admin approval.",
+            )
+
+        connection.commit()
+
+        return jsonify({
+            "message": (
+                "No payment needed for free resource."
+                if new_status == "Paid"
+                else "Rental payment recorded! Pending administrator confirmation."
+            ),
+            "request_id": request_id,
+            "payment_status": new_status,
+            "payment_method": payment_method,
+            "total_rental_amount": total_amount,
+            "bill_number": borrow_request["bill_number"],
+        }), 200
+    except Exception as e:
+        connection.rollback()
+        print("Rental pay error:", e)
+        return jsonify({"message": "Unable to record rental payment"}), 500
+    finally:
+        cursor.close()
+        connection.close()
+
+
+# -------------------------------------------------
+# 8. ADMIN: CONFIRM RENTAL PAYMENT
+# -------------------------------------------------
+
+@borrow_bp.route("/<int:request_id>/confirm-payment", methods=["PUT"])
+@admin_required
+def confirm_borrow_payment(request_id):
+    """Confirm receipt of a student's rental payment."""
+    data = request.get_json(silent=True) or {}
+    method_override = (data.get("payment_method") or "").strip() or None
+
+    connection = get_db_connection()
+    if not connection:
+        return jsonify({"message": "Database connection failed"}), 500
+
+    cursor = connection.cursor(dictionary=True)
+    try:
+        connection.start_transaction()
+        cursor.execute("""
+            SELECT br.*, r.resource_name
+            FROM borrow_requests br
+            JOIN resources r ON br.resource_id = r.resource_id
+            WHERE br.request_id = %s
+            FOR UPDATE
+        """, (request_id,))
+        borrow_request = cursor.fetchone()
+
+        if not borrow_request:
+            connection.rollback()
+            return jsonify({"message": "Borrow request not found"}), 404
+
+        if borrow_request["payment_status"] == "Paid":
+            connection.rollback()
+            return jsonify({"message": "Payment is already confirmed"}), 400
+
+        final_method = (
+            method_override
+            or borrow_request["payment_method"]
+            or "Cash at Admin Desk"
+        )
+
+        cursor.execute("""
+            UPDATE borrow_requests
+            SET payment_status = 'Paid',
+                payment_method = %s,
+                paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP)
+            WHERE request_id = %s
+        """, (final_method, request_id))
+
+        bill_no = borrow_request["bill_number"] or f"SS-BILL-{request_id:05d}"
+        total_amt = float(borrow_request["total_rental_amount"] or 0)
+
+        cursor.execute("""
+            INSERT INTO notifications (user_id, message)
+            VALUES (%s, %s)
+        """, (
+            borrow_request["borrower_id"],
+            f"Your rental payment of ₹{total_amt:.2f} for '{borrow_request['resource_name']}' (Bill {bill_no}) has been confirmed."
+        ))
+
+        connection.commit()
+        return jsonify({
+            "message": "Rental payment confirmed as Paid.",
+            "request_id": request_id,
+            "payment_status": "Paid",
+            "payment_method": final_method,
+            "bill_number": bill_no,
+        }), 200
+    except Exception as e:
+        connection.rollback()
+        print("Confirm rental payment error:", e)
+        return jsonify({"message": "Unable to confirm rental payment"}), 500
+    finally:
+        cursor.close()
+        connection.close()
+
+
+# -------------------------------------------------
+# 9. ADMIN: REJECT RENTAL PAYMENT
+# -------------------------------------------------
+
+@borrow_bp.route("/<int:request_id>/reject-payment", methods=["PUT"])
+@admin_required
+def reject_borrow_payment(request_id):
+    """Reject a pending rental payment so the borrower can retry payment."""
+    data = request.get_json(silent=True) or {}
+    remarks = (data.get("remarks") or "").strip() or None
+
+    connection = get_db_connection()
+    if not connection:
+        return jsonify({"message": "Database connection failed"}), 500
+
+    cursor = connection.cursor(dictionary=True)
+    try:
+        connection.start_transaction()
+        cursor.execute("""
+            SELECT br.*, r.resource_name
+            FROM borrow_requests br
+            JOIN resources r ON br.resource_id = r.resource_id
+            WHERE br.request_id = %s
+            FOR UPDATE
+        """, (request_id,))
+        borrow_request = cursor.fetchone()
+
+        if not borrow_request:
+            connection.rollback()
+            return jsonify({"message": "Borrow request not found"}), 404
+
+        if borrow_request["payment_status"] == "Paid":
+            connection.rollback()
+            return jsonify({"message": "Cannot reject an already confirmed payment"}), 409
+
+        if borrow_request["payment_status"] != "Pending":
+            connection.rollback()
+            return jsonify({"message": "Only pending payments can be rejected"}), 409
+
+        cursor.execute("""
+            UPDATE borrow_requests
+            SET payment_status = 'Rejected'
+            WHERE request_id = %s
+        """, (request_id,))
+
+        bill_no = borrow_request["bill_number"] or f"SS-BILL-{request_id:05d}"
+        total_amt = float(borrow_request["total_rental_amount"] or 0)
+
+        cursor.execute("""
+            INSERT INTO notifications (user_id, message)
+            VALUES (%s, %s)
+        """, (
+            borrow_request["borrower_id"],
+            f"Your rental payment of ₹{total_amt:.2f} for '{borrow_request['resource_name']}' (Bill {bill_no}) was rejected by the Admin."
+            + (f" Reason: {remarks}" if remarks else " Please submit payment again.")
+        ))
+
+        connection.commit()
+        return jsonify({
+            "message": "Rental payment rejected. Borrower has been notified.",
+            "request_id": request_id,
+            "payment_status": "Rejected",
+            "bill_number": bill_no,
+        }), 200
+    except Exception as e:
+        connection.rollback()
+        print("Reject rental payment error:", e)
+        return jsonify({"message": "Unable to reject rental payment"}), 500
     finally:
         cursor.close()
         connection.close()
